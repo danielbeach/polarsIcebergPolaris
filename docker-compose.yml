@@ -1,0 +1,85 @@
+services:
+
+  minio:
+    image: quay.io/minio/minio:latest
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # web console
+    environment:
+      MINIO_ROOT_USER: minio_root
+      MINIO_ROOT_PASSWORD: m1n1opwd
+    command: ["server", "/data", "--console-address", ":9001"]
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 2s
+      timeout: 10s
+      retries: 10
+
+  setup-bucket:
+    image: quay.io/minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: /bin/sh
+    command:
+      - "-c"
+      - >-
+        mc alias set pol http://minio:9000 minio_root m1n1opwd &&
+        (mc mb pol/warehouse || true) &&
+        mc ls pol &&
+        echo "Bucket setup complete."
+
+  polaris:
+    image: apache/polaris:latest
+    ports:
+      - "8181:8181"   # catalog + management API
+      - "8182:8182"   # health / metrics
+    depends_on:
+      minio:
+        condition: service_healthy
+      setup-bucket:
+        condition: service_completed_successfully
+    environment:
+      AWS_REGION: us-west-2
+      AWS_ACCESS_KEY_ID: minio_root
+      AWS_SECRET_ACCESS_KEY: m1n1opwd
+      POLARIS_BOOTSTRAP_CREDENTIALS: POLARIS,root,s3cr3t
+      polaris.realm-context.realms: POLARIS
+      quarkus.otel.sdk.disabled: "true"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8182/q/health"]
+      interval: 2s
+      timeout: 10s
+      retries: 30
+      start_period: 10s
+
+  polaris-setup:
+    image: alpine/curl:latest
+    depends_on:
+      polaris:
+        condition: service_healthy
+    environment:
+      CLIENT_ID: root
+      CLIENT_SECRET: s3cr3t
+      POLARIS_REALM: POLARIS
+      CATALOG_NAME: polars_demo
+      STORAGE_LOCATION: s3://warehouse/polars_demo
+    volumes:
+      - ./polaris-setup:/polaris-setup:ro
+    entrypoint: /bin/sh
+    command: ["-c", "/polaris-setup/setup-catalog.sh && touch /tmp/done && tail -f /dev/null"]
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/done"]
+      interval: 1s
+      timeout: 5s
+      retries: 120
+
+  client:
+    build: ./client
+    depends_on:
+      polaris-setup:
+        condition: service_healthy
+    volumes:
+      - ./src:/app/src:ro
+    working_dir: /app/src
+    command: ["python", "run_all.py"]
